@@ -7,3 +7,4 @@ I'm happy to help if anyone has any issues!
 
 Here is a public discord server where this code (but an updated version looking for STEM fields) sends alerts to those in the corresponding fields
 https://discord.gg/B4DbYARsww
+Additonally, I have added a "heart beat" so you can always know if the bot working.
