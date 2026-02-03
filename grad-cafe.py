@@ -3,59 +3,61 @@ import json
 import requests
 from bs4 import BeautifulSoup
 from pathlib import Path
-from collections import defaultdict
 
-# Broad search; we'll filter by program in code
 SEARCH_URL = "https://www.thegradcafe.com/survey/?degree=PhD&sort=recent"
 
-# Programs we care about (substring match, case-insensitive)
 WATCH_PROGRAM_KEYWORDS = [
     "physics",
-    "math",        # catches "Mathematics", "Math", "Applied Math", etc.
+    "math",
 ]
 
-# Only alert on these key decisions (set to None to see everything)
 WATCH_DECISIONS = {"Accepted", "Rejected", "Waitlisted", "Interview"}
 
-# How often to check (in seconds)
 POLL_INTERVAL = 15 * 60  # 15 minutes
 
-# Where we remember what we've seen
 STATE_FILE = Path("gradcafe_seen.json")
 
-# Discord webhook URL (paste yours here)
-DISCORD_WEBHOOK = ""
+DISCORD_WEBHOOK = "INSERT_YOUR_DISCORD_WEBHOOK_URL_HERE"
 
 
 
-def load_seen_counts():
+# Load/save seen IDs
+def load_seen_ids():
+    """
+    Load the set of entry IDs we've already notified on.
+
+    Supports:
+    - New format: list of ids
+    - Old format: dict or list -> takes keys/values as ids
+    """
     if not STATE_FILE.exists():
-        return {}
+        return set()
+
     try:
         data = json.loads(STATE_FILE.read_text())
-        if isinstance(data, dict):
-            return {raw: 1 for raw in data}
-        elif isinstance(data, dict):
-            return {str(k): int(v) for k, v in data.items()}
-        else:
-            return {}
-    except Exception:
-        return {}
 
-def save_seen_counts(counts: dict):
-    STATE_FILE.write_text(json.dumps(counts, indent=2))
+        if isinstance(data, list):
+            return set(str(x) for x in data)
+
+        if isinstance(data, dict):
+            return set(str(k) for k in data.keys())
+
+        return set()
+
+    except Exception:
+        return set()
+
+
+def save_seen_ids(ids):
+    """Save the set of seen ids as a JSON list."""
+    STATE_FILE.write_text(json.dumps(list(ids), indent=2))
 
 
 def matches_program(program_text: str) -> bool:
-    """Return True if the program looks like one we care about (Physics/Math PhD)."""
     text = program_text.lower()
-    # Must be PhD
     if "phd" not in text:
         return False
-
-    # Must contain at least one of our keywords
     return any(keyword in text for keyword in WATCH_PROGRAM_KEYWORDS)
-
 
 def fetch_results():
     """Fetch the GradCafe survey page and parse entries into a list of dicts."""
@@ -75,8 +77,7 @@ def fetch_results():
 
     rows = table.find_all("tr")
 
-    # Skip header row if present
-    for row in rows[1:]:
+    for row in rows[1:]:  # skip header
         cols = row.find_all("td")
         if len(cols) < 4:
             continue
@@ -86,11 +87,9 @@ def fetch_results():
         added_on = cols[2].get_text(strip=True)
         decision_text = cols[3].get_text(" ", strip=True)
 
-        # Ignore programs we don't care about
         if not matches_program(program):
             continue
 
-        # Rough decision detection
         decision = None
         dt_lower = decision_text.lower()
         if "accepted" in dt_lower:
@@ -102,16 +101,25 @@ def fetch_results():
         elif "interview" in dt_lower:
             decision = "Interview"
 
+        if WATCH_DECISIONS and decision not in WATCH_DECISIONS:
+            continue
+
+        # Build a visible summary for notifications
         raw = " | ".join(
-            [
-                school,
-                program,
-                added_on,
-                decision_text,
-            ]
+            [school, program, added_on, decision_text]
         )
 
-        entry_id = raw  # crude but unique enough for our purposes
+        # --- UNIQUE ID LOGIC ---
+        # Kept running into bug where it couldn't repeat exact same entries, so now find the unique ID of the post on the website
+        # Try to use ANY link (href) in the row as the ID
+        entry_id = None
+        link = row.find("a", href=True)
+        if link:
+            entry_id = link["href"].strip()
+
+        # Fallback if no href at all
+        if not entry_id:
+            entry_id = raw
 
         results.append(
             {
@@ -126,47 +134,37 @@ def fetch_results():
 
     return results
 
-
-def filter_new_interesting_results(results, seen_counts):
-    """Return new interesting results and update seen_counts."""
+def filter_new_interesting_results(results, seen_ids):
+    """
+    Return only entries whose 'id' we haven't seen before,
+    and add those ids to seen_ids.
+    """
     new_hits = []
-    current_seen = defaultdict(int)
 
     for r in results:
-        raw = r["raw"]
-        current_seen[raw] += 1
+        entry_id = r["id"]
 
-        prev_total = seen_counts.get(raw, 0)
-        this_occurence_index = current_seen[raw]
-
-        if this_occurence_index <= prev_total:
+        # If ID already seen, skip
+        if entry_id in seen_ids:
             continue
 
-        if WATCH_DECISIONS and r["decision"] not in WATCH_DECISIONS:
-            continue
-
+        # Otherwise it is new
+        seen_ids.add(entry_id)
         new_hits.append(r)
-
-    for raw, count_in_this_run in current_seen.items():
-        prev_total = seen_counts.get(raw, 0)
-        seen_counts[raw] = max(prev_total, count_in_this_run)
 
     return new_hits
 
-
+# Discord Notification
 def notify(results):
-    """Send a single Discord message with all new hits."""
-    if not DISCORD_WEBHOOK or DISCORD_WEBHOOK.startswith("PASTE_YOUR_"):
-        print("DISCORD_WEBHOOK not set; printing to console instead.\n")
-        print("\n====== NEW GRADCAFE HITS ======")
+    if not results:
+        return
+
+    if not DISCORD_WEBHOOK or DISCORD_WEBHOOK.startswith("PASTE_"):
+        print("Webhook not set, printing instead:\n")
+        print("====== NEW GRADCAFE HITS ======")
         for r in results:
-            print(f"School:   {r['school']}")
-            print(f"Program:  {r['program']}")
-            print(f"Date:     {r['added_on']}")
-            print(f"Decision: {r['decision']}")
-            print(f"Raw:      {r['raw']}")
-            print("-----------------------------")
-        print("================================\n")
+            print(r)
+        print("===============================\n")
         return
 
     content = "**New GradCafe Results Detected!**\n\n"
@@ -181,32 +179,32 @@ def notify(results):
             f"-----------------------------\n"
         )
 
-    payload = {"content": content[:1900]}  # Discord limit is 2000 chars; stay safe
+    payload = {"content": content[:1900]}  # stay under Discord limit
+
     resp = requests.post(DISCORD_WEBHOOK, json=payload, timeout=10)
-    if resp.status_code != 204 and resp.status_code != 200:
+    if resp.status_code not in (200, 204):
         print(f"Discord webhook error: {resp.status_code} {resp.text}")
     else:
         print("\nSent Discord notification!\n")
 
-
 def main_loop():
-    seen_counts = load_seen_counts()
-    print(f"Loaded {len(seen_counts)} unique raw entries from previous runs.")
+    seen_ids = load_seen_ids()
+    print(f"Loaded {len(seen_ids)} previously seen entries.")
 
     while True:
         try:
             print("Checking GradCafe...")
             results = fetch_results()
-            new_hits = filter_new_interesting_results(results, seen_counts)
+            new_hits = filter_new_interesting_results(results, seen_ids)
 
             if new_hits:
                 notify(new_hits)
-                save_seen_counts(seen_counts)
+                save_seen_ids(seen_ids)
             else:
                 print("No new relevant results.")
 
         except Exception as e:
-            print(f"Error during check: {e}")
+            print(f"Error: {e}")
 
         print(f"Sleeping for {POLL_INTERVAL} seconds...\n")
         time.sleep(POLL_INTERVAL)
