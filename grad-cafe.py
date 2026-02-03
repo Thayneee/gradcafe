@@ -3,8 +3,8 @@ import json
 import requests
 from bs4 import BeautifulSoup
 from pathlib import Path
+from collections import defaultdict
 
-# --------- CONFIG ---------
 # Broad search; we'll filter by program in code
 SEARCH_URL = "https://www.thegradcafe.com/survey/?degree=PhD&sort=recent"
 
@@ -25,20 +25,25 @@ STATE_FILE = Path("gradcafe_seen.json")
 
 # Discord webhook URL (paste yours here)
 DISCORD_WEBHOOK = ""
-# ---------------------------
 
 
-def load_seen_ids():
-    if STATE_FILE.exists():
-        try:
-            return set(json.loads(STATE_FILE.read_text()))
-        except Exception:
-            return set()
-    return set()
 
+def load_seen_counts():
+    if not STATE_FILE.exists():
+        return {}
+    try:
+        data = json.loads(STATE_FILE.read_text())
+        if isinstance(data, dict):
+            return {raw: 1 for raw in data}
+        elif isinstance(data, dict):
+            return {str(k): int(v) for k, v in data.items()}
+        else:
+            return {}
+    except Exception:
+        return {}
 
-def save_seen_ids(ids):
-    STATE_FILE.write_text(json.dumps(list(ids), indent=2))
+def save_seen_counts(counts: dict):
+    STATE_FILE.write_text(json.dumps(counts, indent=2))
 
 
 def matches_program(program_text: str) -> bool:
@@ -106,7 +111,7 @@ def fetch_results():
             ]
         )
 
-        entry_id = raw
+        entry_id = raw  # crude but unique enough for our purposes
 
         results.append(
             {
@@ -122,19 +127,29 @@ def fetch_results():
     return results
 
 
-def filter_new_interesting_results(results, seen_ids):
-    """Return new interesting results and update seen_ids."""
+def filter_new_interesting_results(results, seen_counts):
+    """Return new interesting results and update seen_counts."""
     new_hits = []
-    for r in results:
-        if r["id"] in seen_ids:
-            continue
-        seen_ids.add(r["id"])
+    current_seen = defaultdict(int)
 
-        # Filter by decision
+    for r in results:
+        raw = r["raw"]
+        current_seen[raw] += 1
+
+        prev_total = seen_counts.get(raw, 0)
+        this_occurence_index = current_seen[raw]
+
+        if this_occurence_index <= prev_total:
+            continue
+
         if WATCH_DECISIONS and r["decision"] not in WATCH_DECISIONS:
             continue
 
         new_hits.append(r)
+
+    for raw, count_in_this_run in current_seen.items():
+        prev_total = seen_counts.get(raw, 0)
+        seen_counts[raw] = max(prev_total, count_in_this_run)
 
     return new_hits
 
@@ -175,18 +190,18 @@ def notify(results):
 
 
 def main_loop():
-    seen_ids = load_seen_ids()
-    print(f"Loaded {len(seen_ids)} previously seen entries.")
+    seen_counts = load_seen_counts()
+    print(f"Loaded {len(seen_counts)} unique raw entries from previous runs.")
 
     while True:
         try:
             print("Checking GradCafe...")
             results = fetch_results()
-            new_hits = filter_new_interesting_results(results, seen_ids)
+            new_hits = filter_new_interesting_results(results, seen_counts)
 
             if new_hits:
                 notify(new_hits)
-                save_seen_ids(seen_ids)
+                save_seen_counts(seen_counts)
             else:
                 print("No new relevant results.")
 
